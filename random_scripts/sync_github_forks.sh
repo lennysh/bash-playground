@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Discover all forked repos owned by a GitHub user/org and sync each one's
-# default branch with its upstream (parent) repo, server-side via `gh repo sync`.
+# Discover all forked repos owned by a GitHub user/org, check each one against
+# its upstream (parent) repo, and sync only the forks that are behind,
+# server-side via `gh repo sync`.
 
 usage() {
   cat <<EOF
@@ -10,7 +11,7 @@ Usage: $0 [options]
 
 Options:
   -o, --owner <name>   GitHub user/org whose forks to sync (default: authenticated user)
-  -n, --dry-run        List forks that would be synced, but don't sync
+  -n, --dry-run        Show each fork's status and what would be synced, but don't sync
   -f, --force          Hard reset diverged forks to match upstream (DESTRUCTIVE)
   -l, --limit <num>    Max number of repos to list (default: 1000)
   -h, --help           Show this help
@@ -73,15 +74,17 @@ TOTAL=$(printf '%s\n' "$FORKS" | wc -l)
 echo "=========================================================="
 echo "Forks found: $TOTAL"
 [ "$DRY_RUN" -eq 1 ] && echo "Mode:        DRY RUN (no changes)"
-[ "$FORCE" -eq 1 ]   && echo "Mode:        FORCE (diverged branches will be hard reset)"
+[ "$FORCE" -eq 1 ]   && echo "Mode:        FORCE (diverged forks will be hard reset)"
 echo "=========================================================="
 echo ""
 
 SYNCED=0
+CURRENT=0
 SKIPPED=0
 FAILED=0
+WOULD_SYNC=0
+DIVERGED=()
 FAILED_SCOPE=()
-FAILED_DIVERGED=()
 FAILED_OTHER=()
 
 SYNC_ARGS=()
@@ -89,6 +92,7 @@ SYNC_ARGS=()
 
 while IFS=$'\t' read -r fork parent branch archived; do
   [ -z "$fork" ] && continue
+  label="$fork ($branch) <- $parent"
 
   if [ "$archived" = "true" ]; then
     echo "[SKIP]   $fork (archived)"
@@ -102,35 +106,52 @@ while IFS=$'\t' read -r fork parent branch archived; do
     continue
   fi
 
+  # Compare upstream's default branch (HEAD) with the fork's default branch.
+  # status is one of: identical, ahead, behind, diverged.
+  # Read from /dev/null so gh can't consume the loop's stdin.
+  cmp=$(gh api "repos/$parent/compare/HEAD...${fork%%/*}:${fork#*/}:$branch" \
+    --jq '"\(.status) \(.ahead_by) \(.behind_by)"' </dev/null 2>/dev/null || true)
+  read -r status ahead behind <<< "$cmp"
+  status="${status:-unknown}"
+
+  case "$status" in
+    identical)
+      echo "[CURRENT] $label"
+      CURRENT=$((CURRENT + 1))
+      continue
+      ;;
+    ahead)
+      echo "[CURRENT] $label (fork is $ahead ahead, nothing to pull)"
+      CURRENT=$((CURRENT + 1))
+      continue
+      ;;
+    diverged)
+      if [ "$FORCE" -eq 0 ]; then
+        echo "[DIVERGED] $label ($ahead fork-only commit(s), $behind behind)"
+        DIVERGED+=("$fork")
+        continue
+      fi
+      detail="diverged, $behind behind; FORCE will discard $ahead commit(s)"
+      ;;
+    behind)  detail="$behind behind" ;;
+    *)       detail="status unknown, attempting sync" ;;
+  esac
+
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[DRY]    $fork ($branch) <- $parent"
+    echo "[DRY]    $label ($detail)"
+    WOULD_SYNC=$((WOULD_SYNC + 1))
     continue
   fi
 
-  # Read from /dev/null so gh can't consume the loop's stdin
   if output=$(gh repo sync "$fork" "${SYNC_ARGS[@]}" </dev/null 2>&1); then
-    echo "[OK]     $fork ($branch) <- $parent"
+    echo "[OK]     $label ($detail)"
     SYNCED=$((SYNCED + 1))
   else
     FAILED=$((FAILED + 1))
+    echo "[FAIL]   $label ($detail)"
     if grep -q '`workflow` scope' <<< "$output"; then
-      echo "[FAIL]   $fork ($branch) <- $parent"
       echo "         upstream changed GitHub Actions workflows; token needs 'workflow' scope"
       FAILED_SCOPE+=("$fork")
-      continue
-    fi
-
-    # gh's error here can be misleading (e.g. a 404), so ask the compare API
-    # whether the fork has commits upstream doesn't.
-    up_branch=$(gh api "repos/$parent" --jq .default_branch </dev/null 2>/dev/null || true)
-    cmp=$(gh api "repos/$parent/compare/${up_branch:-$branch}...${fork%%/*}:${fork#*/}:$branch" \
-      --jq '"\(.status) \(.ahead_by) \(.behind_by)"' </dev/null 2>/dev/null || true)
-    read -r cmp_status cmp_ahead cmp_behind <<< "$cmp"
-
-    echo "[FAIL]   $fork ($branch) <- $parent"
-    if [ "${cmp_status:-}" = "diverged" ]; then
-      echo "         diverged: fork has $cmp_ahead commit(s) not in upstream, $cmp_behind behind"
-      FAILED_DIVERGED+=("$fork")
     else
       printf '         %s\n' "$output"
       FAILED_OTHER+=("$fork")
@@ -141,24 +162,24 @@ done <<< "$FORKS"
 echo ""
 echo "=========================================================="
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "Dry run complete. Would sync: $((TOTAL - SKIPPED)), skipped: $SKIPPED"
+  echo "Would sync: $WOULD_SYNC | Current: $CURRENT | Diverged: ${#DIVERGED[@]} | Skipped: $SKIPPED"
 else
-  echo "Synced: $SYNCED | Skipped: $SKIPPED | Failed: $FAILED"
-  if [ "${#FAILED_SCOPE[@]}" -gt 0 ]; then
-    echo ""
-    echo "Needs 'workflow' token scope (run: gh auth refresh -s workflow):"
-    printf '  - %s\n' "${FAILED_SCOPE[@]}"
-  fi
-  if [ "${#FAILED_DIVERGED[@]}" -gt 0 ]; then
-    echo ""
-    echo "Diverged from upstream (--force hard resets, DISCARDING fork-only commits):"
-    printf '  - %s\n' "${FAILED_DIVERGED[@]}"
-  fi
-  if [ "${#FAILED_OTHER[@]}" -gt 0 ]; then
-    echo ""
-    echo "Other failures (see errors above):"
-    printf '  - %s\n' "${FAILED_OTHER[@]}"
-  fi
+  echo "Synced: $SYNCED | Current: $CURRENT | Diverged: ${#DIVERGED[@]} | Skipped: $SKIPPED | Failed: $FAILED"
+fi
+if [ "${#DIVERGED[@]}" -gt 0 ]; then
+  echo ""
+  echo "Diverged, not synced (--force hard resets, DISCARDING fork-only commits):"
+  printf '  - %s\n' "${DIVERGED[@]}"
+fi
+if [ "${#FAILED_SCOPE[@]}" -gt 0 ]; then
+  echo ""
+  echo "Needs 'workflow' token scope (run: gh auth refresh -s workflow):"
+  printf '  - %s\n' "${FAILED_SCOPE[@]}"
+fi
+if [ "${#FAILED_OTHER[@]}" -gt 0 ]; then
+  echo ""
+  echo "Other failures (see errors above):"
+  printf '  - %s\n' "${FAILED_OTHER[@]}"
 fi
 echo "=========================================================="
 
