@@ -6,6 +6,7 @@ Small standalone Bash utilities. Each script has its own markdown file beside it
 |--------|------|
 | [`check_podman_image.sh`](check_podman_image.sh) | [check_podman_image.md](check_podman_image.md) |
 | [`check_podman_stats.sh`](check_podman_stats.sh) | [check_podman_stats.md](check_podman_stats.md) |
+| [`cleanup_old_files.sh`](cleanup_old_files.sh) | [cleanup_old_files.md](cleanup_old_files.md) |
 | [`sync_github_forks.sh`](sync_github_forks.sh) | [sync_github_forks.md](sync_github_forks.md) |
 
 ## Adding a script
